@@ -1,0 +1,110 @@
+name: Publish Direct Release
+
+# Local-fork addition (nandoxscr): the upstream `release` job only publishes when all seven
+# kernel families are built. For a single-family dispatch (e.g. 6.1.x-android14 only for
+# duchamp), this workflow grabs the artifacts and publishes them as a GitHub Release in this
+# same repo, so download speeds are fast (releases serve from a CDN, artifacts are rate-
+# limited to ~50 KB/s). GITHUB_TOKEN is enough; no secret setup needed.
+
+on:
+  workflow_run:
+    workflows: ["Build Kernels"]
+    types: [completed]
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    if: >-
+      github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts from the triggering run
+        uses: actions/download-artifact@v7
+        with:
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: artifacts
+
+      - name: Flatten artifacts into dist/
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          # Keep only the files users actually flash or install.
+          find artifacts -type f \( \
+              -name '*-AnyKernel3*.zip' -o \
+              -name '*-BuildInfo*.zip' -o \
+              -name '*.apk' -o \
+              -name 'NoMount-Metamodule-*.zip' \
+            \) -exec cp -n {} dist/ \;
+          # Fallback: if nothing matched (an older artifact layout), copy everything.
+          if [ -z "$(ls -A dist 2>/dev/null)" ]; then
+              find artifacts -type f -exec cp -n {} dist/ \;
+          fi
+          # Pack any artifact directories that are not already zipped.
+          for d in artifacts/*/; do
+              name=$(basename "$d")
+              if ! ls "dist/$name".* >/dev/null 2>&1 && ! ls "dist/$name" >/dev/null 2>&1; then
+                  (cd artifacts && zip -qr "../dist/$name.zip" "$name")
+              fi
+          done
+          ls -la dist/
+
+      - name: Compose release notes
+        id: notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUN_ID=${{ github.event.workflow_run.id }}
+          RUN_URL="${{ github.event.workflow_run.html_url }}"
+          TAG="build-${{ github.event.workflow_run.run_number }}-${RUN_ID}"
+          TITLE="Kernel build #${{ github.event.workflow_run.run_number }}"
+          {
+              echo "Automated release from workflow run [${RUN_ID}](${RUN_URL})."
+              echo
+              echo "## Assets"
+              for f in dist/*; do
+                  name=$(basename "$f")
+                  size=$(du -h "$f" | cut -f1)
+                  echo "- \`${name}\` (${size})"
+              done
+              echo
+              # The build summary from the BuildInfo artifact shows kernel, root, SUSFS, features.
+              summary=$(find artifacts -type f -name 'build-summary-*.md' | head -1)
+              if [ -n "${summary:-}" ]; then
+                  echo "## Build summary"
+                  echo
+                  cat "$summary"
+              fi
+          } > notes.md
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "title=$TITLE" >> "$GITHUB_OUTPUT"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.notes.outputs.tag }}
+          TITLE: ${{ steps.notes.outputs.title }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Create the release (or replace one with the same tag), then upload the assets
+          # separately so a partial failure doesn't leave the tag without files.
+          gh release delete "$TAG" --repo "${{ github.repository }}" --yes --cleanup-tag >/dev/null 2>&1 || true
+          gh release create "$TAG" --repo "${{ github.repository }}" \
+              --title "$TITLE" --notes-file notes.md --target "${{ github.event.workflow_run.head_sha }}"
+          for f in dist/*; do
+              echo "Uploading $(basename "$f")..."
+              for attempt in 1 2 3; do
+                  if gh release upload "$TAG" "$f" --repo "${{ github.repository }}" --clobber; then
+                      break
+                  fi
+                  echo "  attempt $attempt failed, retrying"
+                  sleep 5
+              done
+          done
+          echo "Release ready: https://github.com/${{ github.repository }}/releases/tag/$TAG"
